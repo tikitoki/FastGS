@@ -77,9 +77,9 @@ class OptimizationParams(ParamGroup):
         self.position_lr_final = 0.0000016
         self.position_lr_delay_mult = 0.01
         self.position_lr_max_steps = 30_000
-        self.feature_lr = 0.0025 
-        self.shfeature_lr = 0.005 
-        self.opacity_lr = 0.025 
+        self.feature_lr = 0.0025
+        self.shfeature_lr = 0.005
+        self.opacity_lr = 0.025
         self.scaling_lr = 0.005
         self.rotation_lr = 0.001
         self.percent_dense = 0.001
@@ -89,15 +89,25 @@ class OptimizationParams(ParamGroup):
         self.densify_from_iter = 500
         self.densify_until_iter = 15_000
         self.densify_grad_threshold = 0.0002
-        
+
         # fastgs parameters
         self.loss_thresh = 0.1
-        self.grad_abs_thresh = 0.0012  
+        self.grad_abs_thresh = 0.0012
         self.highfeature_lr = 0.005
         self.lowfeature_lr = 0.0025
         self.grad_thresh = 0.0002
         self.dense = 0.001
         self.mult = 0.5      # multiplier for the compact box to control the tile number of each splat
+
+        # maskgaussian parameters (Plan B: differentiable-mask pruning stage 2)
+        # use_mask is the master switch: False => pristine FastGS behaviour;
+        # True => stage-2 masked rasterization + mask_prune kicks in at mask_from_iter.
+        self.use_mask = False
+        self.mask_lr = 0.01
+        self.lambda_mask = 0.01          # between MaskGaussian Ours-alpha (0.1/1k) and Ours-beta (0.0005/30k)
+        self.mask_prune_iter = 1_000
+        self.mask_from_iter = 20_000     # iter at which stage 2 (render_masked) begins
+        self.mask_until_iter = 30_000    # last iter the mask_loss is active
 
         self.random_background = False
         self.optimizer_type = "default"

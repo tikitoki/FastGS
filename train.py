@@ -16,7 +16,7 @@ from random import randint
 from lpipsPyTorch import lpips
 from utils.loss_utils import l1_loss
 from fused_ssim import fused_ssim as fast_ssim
-from gaussian_renderer import render_fastgs, network_gui_ws
+from gaussian_renderer import render_fastgs, render_masked, network_gui_ws
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
@@ -68,7 +68,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if websockets:
             if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(scene.getTrainCameras()):
                 cam = scene.getTrainCameras()[network_gui_ws.curr_id]
-                net_image = render_fastgs(cam, gaussians, pipe, background, opt.mult, 1.0)["render"]
+                if opt.use_mask and iteration >= opt.mask_from_iter:
+                    net_image = render_masked(cam, gaussians, pipe, background)["render"]
+                else:
+                    net_image = render_fastgs(cam, gaussians, pipe, background, opt.mult, 1.0)["render"]
                 network_gui_ws.latest_width = cam.image_width
                 network_gui_ws.latest_height = cam.image_height
                 network_gui_ws.latest_result = net_image_bytes = memoryview((torch.clamp(net_image, min=0, max=1.0) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy())
@@ -93,7 +96,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if (iteration - 1) == debug_from:
             pipe.debug = True
 
-        render_pkg = render_fastgs(viewpoint_cam, gaussians, pipe, bg, opt.mult)
+        # Plan B: in stage 2 (iter >= mask_from_iter) switch to MaskGaussian's
+        # differentiable masked rasterizer so dL_dmask flows back to _mask_score.
+        if opt.use_mask and iteration >= opt.mask_from_iter:
+            render_pkg = render_masked(viewpoint_cam, gaussians, pipe, bg)
+        else:
+            render_pkg = render_fastgs(viewpoint_cam, gaussians, pipe, bg, opt.mult)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
         # Loss
@@ -101,6 +109,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         Ll1 = l1_loss(image, gt_image)
         ssim_value = fast_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        # Stage-2 mask sparsity loss: penalises the mean kept-fraction so unused
+        # Gaussians are driven towards being masked out (then mask_prune removes them).
+        if opt.use_mask and opt.mask_from_iter <= iteration <= opt.mask_until_iter:
+            mask_loss = (torch.mean(render_pkg["mask"])) ** 2
+            loss = loss + opt.lambda_mask * mask_loss
         loss.backward()
 
         iter_end.record()
@@ -150,12 +163,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # The multiview consistent pruning of fastgs. We do it every 3k iterations after 15k
             # In this stage, the model converge basically. So we can prune more aggressively without degrading rendering quality.
             # You can check the rendering results of 20K iterations in arxiv version (https://arxiv.org/abs/2511.04283), the rendering quality is already very good.
-            if iteration % 3000 == 0 and iteration > 15_000 and iteration < 30_000:
+            #
+            # Plan B: FastGS's heuristic final_prune runs only in stage 1 (up to mask_from_iter);
+            # in stage 2 it is replaced by the data-driven mask_prune further below.
+            final_prune_end = opt.mask_from_iter if opt.use_mask else 30_000
+            if iteration % 3000 == 0 and iteration > 15_000 and iteration < final_prune_end:
                 my_viewpoint_stack = scene.getTrainCameras().copy()
                 camlist = sampling_cameras(my_viewpoint_stack)
 
-                _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)                    
+                _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)
                 gaussians.final_prune_fastgs(min_opacity = 0.1, pruning_score = pruning_score)
+
+            # Plan B stage 2: data-driven mask pruning. Gaussians whose learnable
+            # mask is never selected (res == 0 over 10 Gumbel straight-through draws)
+            # are removed, replacing FastGS's heuristic final_prune in this window.
+            if opt.use_mask and opt.mask_from_iter <= iteration < opt.iterations and iteration % opt.mask_prune_iter == 0:
+                gaussians.mask_prune()
         
             # Optimization step
             if iteration < opt.iterations:

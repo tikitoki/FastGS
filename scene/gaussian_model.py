@@ -20,6 +20,7 @@ from utils.sh_utils import RGB2SH
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
+from copy import deepcopy
 
 try:
     from diff_gaussian_rasterization import SparseGaussianAdam
@@ -34,13 +35,15 @@ class GaussianModel:
             actual_covariance = L @ L.transpose(1, 2)
             symm = strip_symmetric(actual_covariance)
             return symm
-        
+
         self.scaling_activation = torch.exp
         self.scaling_inverse_activation = torch.log
 
         self.covariance_activation = build_covariance_from_scaling_rotation
         self.opacity_activation = torch.sigmoid
         self.inverse_opacity_activation = inverse_sigmoid
+
+        self.mask_activation = nn.LogSoftmax(dim=-1)
 
         self.rotation_activation = torch.nn.functional.normalize
 
@@ -53,19 +56,21 @@ class GaussianModel:
     def __init__(self, sh_degree, optimizer_type="default"):
         self.active_sh_degree = 0
         self.optimizer_type = optimizer_type
-        self.max_sh_degree = sh_degree  
+        self.max_sh_degree = sh_degree
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
         self._features_rest = torch.empty(0)
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
+        self._mask_score = torch.empty(0)
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.xyz_gradient_accum_abs = torch.empty(0)
         self.denom = torch.empty(0)
         self.optimizer = None
         self.shoptimizer = None
+        self.tmp_radii = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
         self.setup_functions()
@@ -80,6 +85,7 @@ class GaussianModel:
             self._scaling,
             self._rotation,
             self._opacity,
+            self._mask_score,
             self.max_radii2D,
             self.xyz_gradient_accum,
             self.xyz_gradient_accum_abs,
@@ -97,6 +103,7 @@ class GaussianModel:
             self._scaling,
             self._rotation,
             self._opacity,
+            self._mask_score,
             self.max_radii2D,
             self.xyz_gradient_accum,
             self.xyz_gradient_accum_abs,
@@ -106,18 +113,19 @@ class GaussianModel:
         )
     
     def restore(self, model_args, training_args):
-        (self.active_sh_degree, 
-        self._xyz, 
-        self._features_dc, 
+        (self.active_sh_degree,
+        self._xyz,
+        self._features_dc,
         self._features_rest,
-        self._scaling, 
-        self._rotation, 
+        self._scaling,
+        self._rotation,
         self._opacity,
-        self.max_radii2D, 
+        self._mask_score,
+        self.max_radii2D,
         xyz_gradient_accum,
-        xyz_gradient_accum_abs, 
+        xyz_gradient_accum_abs,
         denom,
-        opt_dict, 
+        opt_dict,
         shopt_dict,
         self.spatial_lr_scale) = model_args
         self.training_setup(training_args)
@@ -125,7 +133,47 @@ class GaussianModel:
         self.xyz_gradient_accum_abs = xyz_gradient_accum_abs
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)
-        self.shoptimizer.load_state_dict(shopt_dict)
+        if shopt_dict is not None and self.shoptimizer is not None:
+            self.shoptimizer.load_state_dict(shopt_dict)
+
+    def restore_from_3dgs(self, model_args, training_args):
+        (self.active_sh_degree,
+        self._xyz,
+        self._features_dc,
+        self._features_rest,
+        self._scaling,
+        self._rotation,
+        self._opacity,
+        self.max_radii2D,
+        xyz_gradient_accum,
+        xyz_gradient_accum_abs,
+        denom,
+        opt_dict,
+        shopt_dict,
+        self.spatial_lr_scale) = model_args
+        mask_scores = torch.ones((self._xyz.shape[0], 2), dtype=torch.float, device="cuda") @ torch.tensor([[10.,0.], [0., 1.]], dtype=torch.float, device="cuda")
+        self._mask_score = nn.Parameter(mask_scores.requires_grad_(True))
+        self.training_setup(training_args)
+        self.xyz_gradient_accum = xyz_gradient_accum
+        self.xyz_gradient_accum_abs = xyz_gradient_accum_abs
+        self.denom = denom
+
+        state_dict = deepcopy(opt_dict)
+        state_dict['state'][6] = state_dict['state'][5]
+        state_dict['state'][5] = state_dict['state'][4]
+        state_dict['state'][4] = {'step': state_dict['state'][0]['step'],
+                                'exp_avg': torch.zeros_like(self._mask_score),
+                                'exp_avg_sq': torch.zeros_like(self._mask_score)}
+        tmp_param_group = deepcopy(state_dict['param_groups'][3])
+        tmp_param_group['lr'] = training_args.mask_lr
+        tmp_param_group['name'] = 'mask'
+        tmp_param_group['params'] = [4]
+        state_dict['param_groups'].insert(4, tmp_param_group)
+        state_dict['param_groups'][5]['params'] = [5]
+        state_dict['param_groups'][6]['params'] = [6]
+        self.optimizer.load_state_dict(state_dict)
+        if shopt_dict is not None and self.shoptimizer is not None:
+            self.shoptimizer.load_state_dict(shopt_dict)
 
     @property
     def get_scaling(self):
@@ -156,6 +204,10 @@ class GaussianModel:
     @property
     def get_opacity(self):
         return self.opacity_activation(self._opacity)
+
+    @property
+    def get_mask(self):
+        return nn.functional.gumbel_softmax(self.mask_activation(self._mask_score), hard=True)[:, 0:1]
     
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_scaling, scaling_modifier, self._rotation)
@@ -180,6 +232,7 @@ class GaussianModel:
         rots[:, 0] = 1
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
+        mask_scores = torch.ones((fused_point_cloud.shape[0], 2), dtype=torch.float, device="cuda") @ torch.tensor([[10.,0.], [0., 1.]], dtype=torch.float, device="cuda")
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -187,6 +240,7 @@ class GaussianModel:
         self._scaling = nn.Parameter(scales.requires_grad_(True))
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
+        self._mask_score = nn.Parameter(mask_scores.requires_grad_(True))
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
     def training_setup(self, training_args):
@@ -199,6 +253,7 @@ class GaussianModel:
             {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
             {'params': [self._features_dc], 'lr': training_args.lowfeature_lr, "name": "f_dc"},
             {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
+            {'params': [self._mask_score], 'lr': training_args.mask_lr, "name": "mask"},
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
@@ -369,6 +424,7 @@ class GaussianModel:
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
+        self._mask_score = optimizable_tensors["mask"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
 
@@ -406,11 +462,12 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_mask, new_scaling, new_rotation, new_tmp_radii):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
         "opacity": new_opacities,
+        "mask": new_mask,
         "scaling" : new_scaling,
         "rotation" : new_rotation}
 
@@ -419,6 +476,7 @@ class GaussianModel:
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
+        self._mask_score = optimizable_tensors["mask"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
 
@@ -445,25 +503,27 @@ class GaussianModel:
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
+        new_mask = self._mask_score[selected_pts_mask].repeat(N,1)
         new_tmp_radii = self.tmp_radii[selected_pts_mask].repeat(N)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_mask, new_scaling, new_rotation, new_tmp_radii)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
     def densify_and_clone_fastgs(self, metric_mask, filter):
         selected_pts_mask = torch.logical_and(metric_mask, filter)
-        
+
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
         new_features_rest = self._features_rest[selected_pts_mask]
         new_opacities = self._opacity[selected_pts_mask]
+        new_mask = self._mask_score[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
         new_tmp_radii = self.tmp_radii[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_mask, new_scaling, new_rotation, new_tmp_radii)
 
     def densify_and_prune_fastgs(self, max_screen_size, min_opacity, extent, radii, args, importance_score = None, pruning_score = None):
         
@@ -534,7 +594,19 @@ class GaussianModel:
         """Final-stage pruning: remove Gaussians based on opacity and multi-view consistency.
         In the final stage we remove Gaussians that have low opacity or that are flagged by
         our multi-view reconstruction consistency metric (provided as `pruning_score`)."""
-        prune_mask = (self.get_opacity < min_opacity).squeeze() 
+        prune_mask = (self.get_opacity < min_opacity).squeeze()
         scores_mask = pruning_score > 0.9
         final_prune = torch.logical_or(prune_mask, scores_mask)
         self.prune_points(final_prune)
+
+    def mask_prune(self):
+        """Data-driven pruning from MaskGaussian: sample the learnable mask
+        several times via Gumbel-Softmax straight-through and delete Gaussians
+        that are never selected (res == 0) across all samples. Replaces the
+        heuristic final_prune in stage 2 of Plan B."""
+        sample_times = 10
+        batched_mask_score = self._mask_score.unsqueeze(0).repeat(sample_times, 1, 1)
+        res = nn.functional.gumbel_softmax(self.mask_activation(batched_mask_score), hard=True)[:, :, 0].sum(0)
+        prune_mask = (res == 0.).squeeze()
+        self.prune_points(prune_mask)
+        torch.cuda.empty_cache()
